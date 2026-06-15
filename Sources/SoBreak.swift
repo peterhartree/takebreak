@@ -2,6 +2,7 @@ import Cocoa
 import SwiftUI
 import IOKit.pwr_mgt
 import Carbon.HIToolbox
+import Darwin
 
 // MARK: - Configuration
 
@@ -1367,11 +1368,67 @@ class SoBreakController: NSObject {
 
     // MARK: - Lock Screen
 
+    private typealias LockScreenFunction = @convention(c) () -> Void
+
     private func lockScreen() {
+        NSLog("[SoBreak] Lock now requested")
+
+        if lockScreenWithLoginFramework() {
+            return
+        }
+
+        let lockPath = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
+        if runDetachedCommandIfExecutable(path: lockPath, arguments: ["-suspend"]) {
+            return
+        }
+
+        let screenSaverPath = "/System/Library/CoreServices/ScreenSaverEngine.app/Contents/MacOS/ScreenSaverEngine"
+        if runDetachedCommandIfExecutable(path: screenSaverPath, arguments: []) {
+            return
+        }
+
+        NSLog("[SoBreak] Lock mechanisms unavailable — falling back to display sleep")
+        _ = runDetachedCommand(path: "/usr/bin/pmset", arguments: ["displaysleepnow"])
+    }
+
+    private func lockScreenWithLoginFramework() -> Bool {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_NOW) else {
+            if let error = dlerror() {
+                NSLog("[SoBreak] Could not load login framework: \(String(cString: error))")
+            }
+            return false
+        }
+
+        guard let symbol = dlsym(handle, "SACLockScreenImmediate") else {
+            NSLog("[SoBreak] SACLockScreenImmediate unavailable")
+            return false
+        }
+
+        let lockImmediately = unsafeBitCast(symbol, to: LockScreenFunction.self)
+        lockImmediately()
+        return true
+    }
+
+    private func runDetachedCommandIfExecutable(path: String, arguments: [String]) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: path) else {
+            return false
+        }
+
+        return runDetachedCommand(path: path, arguments: arguments)
+    }
+
+    private func runDetachedCommand(path: String, arguments: [String]) -> Bool {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        task.arguments = ["displaysleepnow"]
-        try? task.run()
+        task.executableURL = URL(fileURLWithPath: path)
+        task.arguments = arguments
+
+        do {
+            try task.run()
+            return true
+        } catch {
+            NSLog("[SoBreak] Failed to run \(path): \(error)")
+            return false
+        }
     }
 
     // MARK: - Helpers

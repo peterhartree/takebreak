@@ -204,6 +204,24 @@ test("Snooze countdown logic depends on snooze count") {
     assertTrue(source.contains("private func updateSnoozeButtonState(now: Date = Date())"), "Controller should update the snooze button countdown over time")
 }
 
+// MARK: - Lock Screen Tests
+
+test("Lock now uses an immediate lock mechanism before display sleep fallback") {
+    let source = sourceFileContents()
+    let immediateLockCallRange = source.range(of: "lockScreenWithLoginFramework()")
+    let immediateLockRange = source.range(of: "SACLockScreenImmediate")
+    let displaySleepRange = source.range(of: "displaysleepnow")
+    assertTrue(immediateLockCallRange != nil, "Lock now should attempt the immediate lock helper")
+    assertTrue(immediateLockRange != nil, "Lock now should call macOS's immediate lock function")
+    assertTrue(displaySleepRange != nil, "Display sleep should remain available as a fallback")
+    if let immediateLockCallRange, let displaySleepRange {
+        assertTrue(
+            immediateLockCallRange.lowerBound < displaySleepRange.lowerBound,
+            "Immediate lock should be attempted before display sleep fallback"
+        )
+    }
+}
+
 // MARK: - Grace Remaining Calculation Tests
 
 func graceRemaining(start: Date?, period: TimeInterval, now: Date = Date()) -> Int {
