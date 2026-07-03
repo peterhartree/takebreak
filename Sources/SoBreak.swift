@@ -31,6 +31,7 @@ struct Config {
     static let menuBarUpdateInterval: TimeInterval = 1
     static let firstSnoozeConfirmationDelay: TimeInterval = 5
     static let repeatedSnoozeConfirmationDelay: TimeInterval = 10
+    static let mediaHoldoffReleaseDelay: TimeInterval = 180
     static let lockResetThreshold: TimeInterval = 300    // reset break counter only if locked ≥ 5 min
 }
 
@@ -800,6 +801,7 @@ class SoBreakController: NSObject {
     private var workStartTime: Date?
     private var snoozeCount: Int = 0
     private var snoozeUntil: Date?
+    private var mediaHoldoffEndedAt: Date?
     private var graceStartTime: Date?
     private var graceDuration: TimeInterval = Config.gracePeriod
     private var customWorkDuration: TimeInterval?
@@ -913,7 +915,16 @@ class SoBreakController: NSObject {
                 )
             }
 
-            let status = phase == .alertPending ? "Break due (video/call active)" : "Working"
+            let status: String
+            if phase == .alertPending {
+                if let remaining = deferredAlertDelayRemainingSeconds() {
+                    status = remaining > 0 ? "Break due (showing in \(formatShortDuration(remaining)))" : "Break due (showing soon)"
+                } else {
+                    status = "Break due (video/call active)"
+                }
+            } else {
+                status = "Working"
+            }
             updateStatusMenuItem("\(status) — \(minutes) min")
 
         case .alertShown:
@@ -998,6 +1009,7 @@ class SoBreakController: NSObject {
             // Preserve workStartTime so a quick unlock (< lockResetThreshold) resumes the counter.
             self.snoozeCount = 0
             self.snoozeUntil = nil
+            self.mediaHoldoffEndedAt = nil
             self.graceStartTime = nil
             self.customWorkDuration = nil
             self.updatePomodoroMenuItems()
@@ -1024,6 +1036,21 @@ class SoBreakController: NSObject {
         graceTimer = nil
         nagTimer?.invalidate()
         nagTimer = nil
+    }
+
+    private func deferredAlertDelayRemainingSeconds(now: Date = Date()) -> Int? {
+        guard let mediaHoldoffEndedAt else { return nil }
+        let readyAt = mediaHoldoffEndedAt.addingTimeInterval(Config.mediaHoldoffReleaseDelay)
+        return max(0, Int(ceil(readyAt.timeIntervalSince(now))))
+    }
+
+    private func formatShortDuration(_ seconds: Int) -> String {
+        let minutes = seconds / 60
+        let seconds = seconds % 60
+        if minutes > 0 {
+            return seconds > 0 ? "\(minutes)m \(seconds)s" : "\(minutes)m"
+        }
+        return "\(seconds)s"
     }
 
     private func snoozeConfirmationDelay() -> TimeInterval {
@@ -1078,6 +1105,7 @@ class SoBreakController: NSObject {
         workStartTime = workStartTime ?? Date()
         snoozeCount = 0
         snoozeUntil = nil
+        mediaHoldoffEndedAt = nil
         graceStartTime = nil
         snoozeUnlockAt = nil
         fiveMoreUnlockAt = nil
@@ -1123,6 +1151,7 @@ class SoBreakController: NSObject {
                         NSLog("[SoBreak] Alert deferred — media/call active")
                     }
                     phase = .alertPending
+                    mediaHoldoffEndedAt = nil
                 } else {
                     showBreakAlert()
                 }
@@ -1131,9 +1160,25 @@ class SoBreakController: NSObject {
     }
 
     private func checkAssertions() {
-        if phase == .alertPending && !MediaDetector.isMediaActive() {
-            NSLog("[SoBreak] Media no longer active — showing deferred alert")
-            showBreakAlert()
+        guard phase == .alertPending else { return }
+
+        if MediaDetector.isMediaActive() {
+            if mediaHoldoffEndedAt != nil {
+                NSLog("[SoBreak] Media active again — restarting post-media delay")
+            }
+            mediaHoldoffEndedAt = nil
+            return
+        }
+
+        let now = Date()
+        if let remaining = deferredAlertDelayRemainingSeconds(now: now) {
+            if remaining <= 0 {
+                NSLog("[SoBreak] Post-media delay finished — showing deferred alert")
+                showBreakAlert()
+            }
+        } else {
+            mediaHoldoffEndedAt = now
+            NSLog("[SoBreak] Media no longer active — waiting \(Int(Config.mediaHoldoffReleaseDelay))s before showing deferred alert")
         }
     }
 
@@ -1142,6 +1187,7 @@ class SoBreakController: NSObject {
     private func showBreakAlert() {
         NSLog("[SoBreak] Showing break alert (snoozeCount: \(snoozeCount))")
         phase = .alertShown
+        mediaHoldoffEndedAt = nil
 
         let elapsed = workStartTime.map { Int(Date().timeIntervalSince($0)) / 60 } ?? 0
 
@@ -1217,6 +1263,7 @@ class SoBreakController: NSObject {
         }
         phase = .working
         snoozeUntil = Date().addingTimeInterval(duration)
+        mediaHoldoffEndedAt = nil
         hideDim()
         overlayController.dismiss()
         NSLog("[SoBreak] Snoozed (count: \(snoozeCount), duration: \(Int(duration/60)) min), next alert after \(snoozeUntil!)")
@@ -1229,6 +1276,7 @@ class SoBreakController: NSObject {
             if MediaDetector.isMediaActive() {
                 NSLog("[SoBreak] Media active after snooze — deferring alert")
                 self.phase = .alertPending
+                self.mediaHoldoffEndedAt = nil
             } else {
                 NSLog("[SoBreak] No media active — showing break alert")
                 self.showBreakAlert()
@@ -1246,6 +1294,7 @@ class SoBreakController: NSObject {
         graceStartTime = Date()
         graceDuration = Config.gracePeriod
         snoozeUnlockAt = nil
+        mediaHoldoffEndedAt = nil
 
         let dogeEnum = DogeImage.forGrace
         overlayController.dogeImageEnum = dogeEnum

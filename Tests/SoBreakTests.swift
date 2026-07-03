@@ -204,6 +204,22 @@ test("Snooze countdown logic depends on snooze count") {
     assertTrue(source.contains("private func updateSnoozeButtonState(now: Date = Date())"), "Controller should update the snooze button countdown over time")
 }
 
+// MARK: - Media Holdoff Tests
+
+test("Media holdoff release delay is configured") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("static let mediaHoldoffReleaseDelay: TimeInterval = 180"), "Deferred media alerts should wait 3 minutes after media stops")
+    assertTrue(source.contains("private var mediaHoldoffEndedAt: Date?"), "Controller should track when media first becomes inactive")
+}
+
+test("Deferred media alert waits after media stops") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("mediaHoldoffEndedAt.addingTimeInterval(Config.mediaHoldoffReleaseDelay)"), "Deferred alert should use the post-media delay deadline")
+    assertTrue(source.contains("Media no longer active — waiting \\(Int(Config.mediaHoldoffReleaseDelay))s before showing deferred alert"), "Controller should start the post-media delay before showing the alert")
+    assertTrue(source.contains("Media active again — restarting post-media delay"), "Controller should restart the delay if media resumes")
+    assertTrue(source.contains("Post-media delay finished — showing deferred alert"), "Controller should show the alert only after the delay finishes")
+}
+
 // MARK: - Lock Screen Tests
 
 test("Lock now uses an immediate lock mechanism before display sleep fallback") {
