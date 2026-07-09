@@ -189,6 +189,8 @@ test("Snooze confirmation delays are configured") {
     let source = sourceFileContents()
     assertTrue(source.contains("static let firstSnoozeConfirmationDelay: TimeInterval = 5"), "First snooze should wait 5 seconds")
     assertTrue(source.contains("static let repeatedSnoozeConfirmationDelay: TimeInterval = 10"), "Repeated snoozes should wait 10 seconds")
+    assertTrue(source.contains("firstSnoozeConfirmationSeconds = Self.double"), "First snooze confirmation delay should be persisted in settings")
+    assertTrue(source.contains("repeatedSnoozeConfirmationSeconds = Self.double"), "Repeated snooze confirmation delay should be persisted in settings")
 }
 
 test("Snooze button is disabled until countdown finishes") {
@@ -200,7 +202,7 @@ test("Snooze button is disabled until countdown finishes") {
 test("Snooze countdown logic depends on snooze count") {
     let source = sourceFileContents()
     assertTrue(source.contains("private func snoozeConfirmationDelay() -> TimeInterval"), "Controller should expose snooze countdown timing")
-    assertTrue(source.contains("snoozeCount == 0 ? Config.firstSnoozeConfirmationDelay : Config.repeatedSnoozeConfirmationDelay"), "First snooze should use 5 seconds and later snoozes 10 seconds")
+    assertTrue(source.contains("snoozeCount == 0 ? settings.firstSnoozeConfirmationDelay : settings.repeatedSnoozeConfirmationDelay"), "Snooze confirmation delays should come from settings")
     assertTrue(source.contains("private func updateSnoozeButtonState(now: Date = Date())"), "Controller should update the snooze button countdown over time")
 }
 
@@ -214,10 +216,55 @@ test("Media holdoff release delay is configured") {
 
 test("Deferred media alert waits after media stops") {
     let source = sourceFileContents()
-    assertTrue(source.contains("mediaHoldoffEndedAt.addingTimeInterval(Config.mediaHoldoffReleaseDelay)"), "Deferred alert should use the post-media delay deadline")
-    assertTrue(source.contains("Media no longer active — waiting \\(Int(Config.mediaHoldoffReleaseDelay))s before showing deferred alert"), "Controller should start the post-media delay before showing the alert")
+    assertTrue(source.contains("mediaHoldoffEndedAt.addingTimeInterval(settings.mediaHoldoffReleaseDelay)"), "Deferred alert should use the configured post-media delay deadline")
+    assertTrue(source.contains("Media no longer active — waiting \\(Int(settings.mediaHoldoffReleaseDelay))s before showing deferred alert"), "Controller should start the configured post-media delay before showing the alert")
     assertTrue(source.contains("Media active again — restarting post-media delay"), "Controller should restart the delay if media resumes")
     assertTrue(source.contains("Post-media delay finished — showing deferred alert"), "Controller should show the alert only after the delay finishes")
+}
+
+// MARK: - Settings Tests
+
+test("Settings window is available from the menu") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("class SettingsWindowController"), "App should define a settings window controller")
+    assertTrue(source.contains("SettingsView(settings: settings"), "Settings window should host the SwiftUI settings view")
+    assertTrue(source.contains("NSMenuItem(title: \"Settings...\""), "Menu should expose a Settings item")
+    assertTrue(source.contains("#selector(showSettings)"), "Settings menu item should open the settings window")
+}
+
+test("Session durations are settings-backed") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("final class AppSettings: ObservableObject"), "Settings should be observable and persisted")
+    assertTrue(source.contains("customWorkDuration ?? activeWorkDuration ?? settings.workDuration"), "Default work duration should use a settings-backed cycle snapshot")
+    assertTrue(source.contains("activeAmberLeadTime ?? settings.amberLeadTime"), "Amber warning should use a settings-backed cycle snapshot")
+    assertTrue(source.contains("graceDuration = settings.gracePeriod"), "Wrap-up countdown should use settings")
+    assertTrue(source.contains("graceDuration = settings.finalExtension"), "Extra time countdown should use settings")
+}
+
+test("Snooze durations are settings-backed") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("private func snoozeDuration(forSnoozeNumber number: Int) -> TimeInterval"), "Snooze duration selection should be centralised")
+    assertTrue(source.contains("case 1: return settings.snoozeDuration"), "First snooze should use configured duration")
+    assertTrue(source.contains("case 2: return settings.shortSnoozeDuration"), "Second snooze should use configured duration")
+    assertTrue(source.contains("default: return settings.persistentSnoozeDuration"), "Later snoozes should use configured duration")
+    assertTrue(source.contains("pendingSnoozeDuration = nextSnoozeSeconds"), "Visible snooze labels should snapshot the pending duration")
+    assertTrue(source.contains("let duration = pendingSnoozeDuration ?? snoozeDuration(forSnoozeNumber: snoozeCount)"), "Snooze action should use the same snapshotted duration")
+}
+
+test("Pomodoro presets are settings-backed") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("settings.shortPomodoroMinutesInt"), "Short focus timer should use settings")
+    assertTrue(source.contains("settings.longPomodoroMinutesInt"), "Long focus timer should use settings")
+    assertTrue(source.contains("#selector(startPomodoroShort)"), "Short pomodoro menu action should be settings-backed")
+    assertTrue(source.contains("#selector(startPomodoroLong)"), "Long pomodoro menu action should be settings-backed")
+}
+
+test("Media deferral and sound are configurable") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("settings.mediaDeferralEnabled && MediaDetector.isMediaActive()"), "Media deferral should be optional")
+    assertTrue(source.contains("guard settings.mediaDeferralEnabled else"), "Pending media deferral should stop when disabled")
+    assertTrue(source.contains("overlayController.show(playSound: settings.soundEnabled"), "Break alert sound should use settings")
+    assertTrue(source.contains("if settings.soundEnabled"), "Toast sound should use settings")
 }
 
 // MARK: - Lock Screen Tests

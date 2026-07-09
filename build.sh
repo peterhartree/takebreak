@@ -30,9 +30,11 @@ mkdir -p "$MACOS"
 # Compile
 swiftc \
     $DEBUG_FLAG \
+    -parse-as-library \
     -O \
     -framework Cocoa \
     -framework SwiftUI \
+    -framework Combine \
     -framework IOKit \
     -o "$MACOS/$APP_NAME" \
     "$SCRIPT_DIR/Sources/SoBreak.swift"

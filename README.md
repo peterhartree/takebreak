@@ -12,8 +12,9 @@ A menu bar break reminder for macOS. Nudges you to take a break after an hour of
 - **Snooze** — dismiss with a 10-minute (then 5-minute) snooze; messages escalate the longer you go
 - **Grace period** — "Take a break" starts a 2-minute countdown to wrap up, then prompts you to lock your screen
 - **Media-aware** — defers alerts while you're on a video call or watching something
-- **Pomodoro timers** — start a 25 or 45 minute focused work timer via the menu bar or Cmd+Option+T
+- **Focus timers** — start short or long focused work timers via the menu bar or Cmd+Option+T
 - **Screen lock detection** — the timer resets automatically when you lock/unlock your screen
+- **Configurable timings** — adjust session length, warnings, snoozes, wrap-up time, media deferral, sounds, and focus timer presets from Settings
 
 ## Install
 
