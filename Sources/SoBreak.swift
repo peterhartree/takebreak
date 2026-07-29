@@ -1386,6 +1386,8 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    pauseCard
+
                     SettingsSection(title: "Session") {
                         MinutesStepper(
                             title: "Break reminder after",
@@ -1435,10 +1437,6 @@ struct SettingsView: View {
                         MinutesStepper(title: "Short focus timer", value: $draft.shortPomodoroMinutes, range: 5...90, step: 5)
                         MinutesStepper(title: "Long focus timer", value: $draft.longPomodoroMinutes, range: 5...120, step: 5)
                     }
-
-                    SettingsSection(title: "Pause") {
-                        pauseControls
-                    }
                 }
                 .padding(24)
             }
@@ -1458,6 +1456,30 @@ struct SettingsView: View {
                 onCancel: { challenge = nil }
             )
         }
+    }
+
+    /// The emergency override lives at the top, visually set apart from the
+    /// settings: it is an action, not a preference, and needs to be findable
+    /// in a hurry.
+    private var pauseCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("⏸")
+                    .font(.system(size: 14))
+                Text("Emergency pause")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundColor(Palette.suiInk)
+            }
+            pauseControls
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.suiCyan.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Palette.suiCyan, lineWidth: 1.5)
+        )
     }
 
     @ViewBuilder
