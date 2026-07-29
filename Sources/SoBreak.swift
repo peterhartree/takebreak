@@ -34,6 +34,12 @@ struct Config {
     static let repeatedSnoozeConfirmationDelay: TimeInterval = 10
     static let mediaHoldoffReleaseDelay: TimeInterval = 180
     static let lockResetThreshold: TimeInterval = 300    // reset break counter only if locked ≥ 5 min
+
+    #if DEBUG
+    static let maxMediaDeferral: TimeInterval = 30       // short cap for testing
+    #else
+    static let maxMediaDeferral: TimeInterval = 1800     // media can defer a due break by at most 30 min
+    #endif
 }
 
 // MARK: - Settings
@@ -98,7 +104,7 @@ final class AppSettings: ObservableObject {
         soundEnabled = Self.bool(defaults, Keys.soundEnabled, true)
         shortPomodoroMinutes = Self.double(defaults, Keys.shortPomodoroMinutes, 25, 5...90)
         longPomodoroMinutes = Self.double(defaults, Keys.longPomodoroMinutes, 45, 5...120)
-        lockResetMinutes = Self.double(defaults, Keys.lockResetMinutes, Config.lockResetThreshold / 60, 1...30)
+        lockResetMinutes = Self.double(defaults, Keys.lockResetMinutes, Config.lockResetThreshold / 60, Self.lockResetRange)
         firstSnoozeConfirmationSeconds = Self.double(defaults, Keys.firstSnoozeConfirmationSeconds, Config.firstSnoozeConfirmationDelay, 0...30)
         repeatedSnoozeConfirmationSeconds = Self.double(defaults, Keys.repeatedSnoozeConfirmationSeconds, Config.repeatedSnoozeConfirmationDelay, 0...30)
         isLoading = false
@@ -112,7 +118,7 @@ final class AppSettings: ObservableObject {
     var gracePeriod: TimeInterval { minutesToSeconds(wrapUpMinutes, minimum: 1) }
     var finalExtension: TimeInterval { minutesToSeconds(finalExtensionMinutes, minimum: 1) }
     var mediaHoldoffReleaseDelay: TimeInterval { minutesToSeconds(mediaHoldoffMinutes, minimum: 0) }
-    var lockResetThreshold: TimeInterval { minutesToSeconds(lockResetMinutes, minimum: 1) }
+    var lockResetThreshold: TimeInterval { minutesToSeconds(lockResetMinutes, minimum: Self.lockResetRange.lowerBound * 60) }
     var firstSnoozeConfirmationDelay: TimeInterval { max(0, firstSnoozeConfirmationSeconds) }
     var repeatedSnoozeConfirmationDelay: TimeInterval { max(0, repeatedSnoozeConfirmationSeconds) }
     var shortPomodoroMinutesInt: Int { max(1, Int(shortPomodoroMinutes.rounded())) }
@@ -140,6 +146,15 @@ final class AppSettings: ObservableObject {
         (Config.workDuration < 60 ? Config.workDuration / 60 : 1)...180
     }
 
+    // Floor of 5 min in release so a token screen lock can't reset the break clock.
+    static var lockResetRange: ClosedRange<Double> {
+        #if DEBUG
+        return 1...30
+        #else
+        return 5...30
+        #endif
+    }
+
     private static func double(_ defaults: UserDefaults, _ key: String, _ fallback: Double, _ range: ClosedRange<Double>) -> Double {
         let value = defaults.object(forKey: key) == nil ? fallback : defaults.double(forKey: key)
         guard value.isFinite else { return fallback }
@@ -162,6 +177,263 @@ final class AppSettings: ObservableObject {
     private func save(_ key: String, _ value: Bool) {
         guard !isLoading else { return }
         defaults.set(value, forKey: key)
+    }
+}
+
+// MARK: - Persisted Runtime State
+
+/// Enforcement state that survives relaunch, so quitting or killing the app
+/// never resets the break clock.
+struct PersistedState {
+    enum CoarsePhase: String {
+        case working, alert, grace, nagging
+    }
+
+    enum LaunchDecision: Equatable {
+        case fresh
+        case resume(shiftWorkStartBy: TimeInterval)
+    }
+
+    private enum Keys {
+        #if DEBUG
+        private static let prefix = "debug."
+        #else
+        private static let prefix = ""
+        #endif
+
+        static let workStartTime = prefix + "state.workStartTime"
+        static let snoozeCount = prefix + "state.snoozeCount"
+        static let snoozeUntil = prefix + "state.snoozeUntil"
+        static let activeWorkDuration = prefix + "state.activeWorkDuration"
+        static let activeAmberLeadTime = prefix + "state.activeAmberLeadTime"
+        static let pomodoroStart = prefix + "state.pomodoroStart"
+        static let pomodoroDuration = prefix + "state.pomodoroDuration"
+        static let alertPendingSince = prefix + "state.alertPendingSince"
+        static let fiveMoreClickCount = prefix + "state.fiveMoreClickCount"
+        static let coarsePhase = prefix + "state.coarsePhase"
+        static let lockedAt = prefix + "state.lockedAt"
+        static let pausedUntil = prefix + "state.pausedUntil"
+        static let lastAliveAt = prefix + "state.lastAliveAt"
+    }
+
+    var workStartTime: Date?
+    var snoozeCount: Int = 0
+    var snoozeUntil: Date?
+    var activeWorkDuration: TimeInterval?
+    var activeAmberLeadTime: TimeInterval?
+    var pomodoroStart: Date?
+    var pomodoroDuration: TimeInterval?
+    var alertPendingSince: Date?
+    var fiveMoreClickCount: Int = 0
+    var coarsePhase: CoarsePhase = .working
+    var lockedAt: Date?
+    var pausedUntil: Date?
+    var lastAliveAt: Date?
+
+    /// Decides how to treat persisted state at launch. Pure so it is unit-testable.
+    /// Dead time (app not running) counts as a break once it reaches the lock-reset
+    /// threshold; a quick kill/relaunch resumes the clock unchanged. Time spent with
+    /// the screen locked is credited back, mirroring the live unlock handler.
+    static func launchDecision(now: Date, lastAliveAt: Date?, lockedAt: Date?,
+                               workStartTime: Date?, lockResetThreshold: TimeInterval) -> LaunchDecision {
+        guard let workStartTime, workStartTime <= now else { return .fresh }
+        if let lockedAt {
+            let gap = now.timeIntervalSince(lockedAt)
+            return gap >= lockResetThreshold ? .fresh : .resume(shiftWorkStartBy: max(0, gap))
+        }
+        guard let lastAliveAt, lastAliveAt <= now else { return .fresh }
+        let gap = now.timeIntervalSince(lastAliveAt)
+        return gap >= lockResetThreshold ? .fresh : .resume(shiftWorkStartBy: 0)
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> PersistedState {
+        var state = PersistedState()
+        state.workStartTime = date(defaults, Keys.workStartTime)
+        state.snoozeCount = defaults.integer(forKey: Keys.snoozeCount)
+        state.snoozeUntil = date(defaults, Keys.snoozeUntil)
+        state.activeWorkDuration = interval(defaults, Keys.activeWorkDuration)
+        state.activeAmberLeadTime = interval(defaults, Keys.activeAmberLeadTime)
+        state.pomodoroStart = date(defaults, Keys.pomodoroStart)
+        state.pomodoroDuration = interval(defaults, Keys.pomodoroDuration)
+        state.alertPendingSince = date(defaults, Keys.alertPendingSince)
+        state.fiveMoreClickCount = defaults.integer(forKey: Keys.fiveMoreClickCount)
+        state.coarsePhase = defaults.string(forKey: Keys.coarsePhase).flatMap(CoarsePhase.init) ?? .working
+        state.lockedAt = date(defaults, Keys.lockedAt)
+        state.pausedUntil = date(defaults, Keys.pausedUntil)
+        state.lastAliveAt = date(defaults, Keys.lastAliveAt)
+        return state
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        Self.set(defaults, Keys.workStartTime, workStartTime)
+        defaults.set(snoozeCount, forKey: Keys.snoozeCount)
+        Self.set(defaults, Keys.snoozeUntil, snoozeUntil)
+        Self.set(defaults, Keys.activeWorkDuration, activeWorkDuration)
+        Self.set(defaults, Keys.activeAmberLeadTime, activeAmberLeadTime)
+        Self.set(defaults, Keys.pomodoroStart, pomodoroStart)
+        Self.set(defaults, Keys.pomodoroDuration, pomodoroDuration)
+        Self.set(defaults, Keys.alertPendingSince, alertPendingSince)
+        defaults.set(fiveMoreClickCount, forKey: Keys.fiveMoreClickCount)
+        defaults.set(coarsePhase.rawValue, forKey: Keys.coarsePhase)
+        Self.set(defaults, Keys.lockedAt, lockedAt)
+        Self.set(defaults, Keys.pausedUntil, pausedUntil)
+        Self.set(defaults, Keys.lastAliveAt, lastAliveAt)
+    }
+
+    static func writeHeartbeat(_ date: Date = Date(), to defaults: UserDefaults = .standard) {
+        defaults.set(date.timeIntervalSince1970, forKey: Keys.lastAliveAt)
+    }
+
+    private static func date(_ defaults: UserDefaults, _ key: String) -> Date? {
+        guard defaults.object(forKey: key) != nil else { return nil }
+        let value = defaults.double(forKey: key)
+        guard value.isFinite, value > 0 else { return nil }
+        return Date(timeIntervalSince1970: value)
+    }
+
+    private static func interval(_ defaults: UserDefaults, _ key: String) -> TimeInterval? {
+        guard defaults.object(forKey: key) != nil else { return nil }
+        let value = defaults.double(forKey: key)
+        guard value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    private static func set(_ defaults: UserDefaults, _ key: String, _ value: Date?) {
+        if let value {
+            defaults.set(value.timeIntervalSince1970, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    private static func set(_ defaults: UserDefaults, _ key: String, _ value: TimeInterval?) {
+        if let value {
+            defaults.set(value, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}
+
+// MARK: - Settings Snapshot and Weakening Gate
+
+/// Value copy of all settings, used as the editable draft in the Settings UI
+/// so changes only apply on Save (and weakening ones only after the challenge).
+struct SettingsSnapshot: Equatable {
+    var workDurationMinutes: Double
+    var amberLeadMinutes: Double
+    var firstSnoozeMinutes: Double
+    var secondSnoozeMinutes: Double
+    var laterSnoozeMinutes: Double
+    var wrapUpMinutes: Double
+    var finalExtensionMinutes: Double
+    var mediaDeferralEnabled: Bool
+    var mediaHoldoffMinutes: Double
+    var soundEnabled: Bool
+    var shortPomodoroMinutes: Double
+    var longPomodoroMinutes: Double
+    var lockResetMinutes: Double
+    var firstSnoozeConfirmationSeconds: Double
+    var repeatedSnoozeConfirmationSeconds: Double
+
+    init(from settings: AppSettings) {
+        workDurationMinutes = settings.workDurationMinutes
+        amberLeadMinutes = settings.amberLeadMinutes
+        firstSnoozeMinutes = settings.firstSnoozeMinutes
+        secondSnoozeMinutes = settings.secondSnoozeMinutes
+        laterSnoozeMinutes = settings.laterSnoozeMinutes
+        wrapUpMinutes = settings.wrapUpMinutes
+        finalExtensionMinutes = settings.finalExtensionMinutes
+        mediaDeferralEnabled = settings.mediaDeferralEnabled
+        mediaHoldoffMinutes = settings.mediaHoldoffMinutes
+        soundEnabled = settings.soundEnabled
+        shortPomodoroMinutes = settings.shortPomodoroMinutes
+        longPomodoroMinutes = settings.longPomodoroMinutes
+        lockResetMinutes = settings.lockResetMinutes
+        firstSnoozeConfirmationSeconds = settings.firstSnoozeConfirmationSeconds
+        repeatedSnoozeConfirmationSeconds = settings.repeatedSnoozeConfirmationSeconds
+    }
+
+    private init() {
+        workDurationMinutes = Config.workDuration / 60
+        amberLeadMinutes = Config.amberLeadTime / 60
+        firstSnoozeMinutes = Config.snoozeDuration / 60
+        secondSnoozeMinutes = Config.shortSnoozeDuration / 60
+        laterSnoozeMinutes = Config.persistentSnoozeDuration / 60
+        wrapUpMinutes = Config.gracePeriod / 60
+        finalExtensionMinutes = Config.finalExtension / 60
+        mediaDeferralEnabled = true
+        mediaHoldoffMinutes = Config.mediaHoldoffReleaseDelay / 60
+        soundEnabled = true
+        shortPomodoroMinutes = 25
+        longPomodoroMinutes = 45
+        lockResetMinutes = Config.lockResetThreshold / 60
+        firstSnoozeConfirmationSeconds = Config.firstSnoozeConfirmationDelay
+        repeatedSnoozeConfirmationSeconds = Config.repeatedSnoozeConfirmationDelay
+    }
+
+    static let defaults = SettingsSnapshot()
+
+    func apply(to settings: AppSettings) {
+        settings.workDurationMinutes = workDurationMinutes
+        settings.amberLeadMinutes = amberLeadMinutes
+        settings.firstSnoozeMinutes = firstSnoozeMinutes
+        settings.secondSnoozeMinutes = secondSnoozeMinutes
+        settings.laterSnoozeMinutes = laterSnoozeMinutes
+        settings.wrapUpMinutes = wrapUpMinutes
+        settings.finalExtensionMinutes = finalExtensionMinutes
+        settings.mediaDeferralEnabled = mediaDeferralEnabled
+        settings.mediaHoldoffMinutes = mediaHoldoffMinutes
+        settings.soundEnabled = soundEnabled
+        settings.shortPomodoroMinutes = shortPomodoroMinutes
+        settings.longPomodoroMinutes = longPomodoroMinutes
+        settings.lockResetMinutes = lockResetMinutes
+        settings.firstSnoozeConfirmationSeconds = firstSnoozeConfirmationSeconds
+        settings.repeatedSnoozeConfirmationSeconds = repeatedSnoozeConfirmationSeconds
+    }
+}
+
+/// Classifies settings changes by whether they weaken break enforcement.
+/// Weakening changes require the typing challenge before they apply.
+enum SettingsGate {
+    struct Rule {
+        let label: String
+        let increaseWeakens: Bool
+        let unit: String  // empty for toggles
+        let value: (SettingsSnapshot) -> Double
+    }
+
+    static let rules: [Rule] = [
+        Rule(label: "Break reminder after", increaseWeakens: true, unit: "min", value: { $0.workDurationMinutes }),
+        Rule(label: "First snooze", increaseWeakens: true, unit: "min", value: { $0.firstSnoozeMinutes }),
+        Rule(label: "Second snooze", increaseWeakens: true, unit: "min", value: { $0.secondSnoozeMinutes }),
+        Rule(label: "Later snoozes", increaseWeakens: true, unit: "min", value: { $0.laterSnoozeMinutes }),
+        Rule(label: "Wrap-up countdown", increaseWeakens: true, unit: "min", value: { $0.wrapUpMinutes }),
+        Rule(label: "Extra time button", increaseWeakens: true, unit: "min", value: { $0.finalExtensionMinutes }),
+        Rule(label: "Wait after media stops", increaseWeakens: true, unit: "min", value: { $0.mediaHoldoffMinutes }),
+        Rule(label: "Short focus timer", increaseWeakens: true, unit: "min", value: { $0.shortPomodoroMinutes }),
+        Rule(label: "Long focus timer", increaseWeakens: true, unit: "min", value: { $0.longPomodoroMinutes }),
+        Rule(label: "Defer reminders during video or calls", increaseWeakens: true, unit: "", value: { $0.mediaDeferralEnabled ? 1 : 0 }),
+        Rule(label: "First snooze unlock delay", increaseWeakens: false, unit: "sec", value: { $0.firstSnoozeConfirmationSeconds }),
+        Rule(label: "Later snooze unlock delay", increaseWeakens: false, unit: "sec", value: { $0.repeatedSnoozeConfirmationSeconds }),
+        Rule(label: "Reset after screen locked for", increaseWeakens: false, unit: "min", value: { $0.lockResetMinutes }),
+        Rule(label: "Play reminder sounds", increaseWeakens: false, unit: "", value: { $0.soundEnabled ? 1 : 0 }),
+    ]
+
+    /// Human-readable descriptions of the changes that weaken enforcement, or
+    /// empty when everything in the draft is neutral or strengthening.
+    static func weakeningChanges(from old: SettingsSnapshot, to new: SettingsSnapshot) -> [String] {
+        rules.compactMap { rule in
+            let before = rule.value(old)
+            let after = rule.value(new)
+            guard before != after else { return nil }
+            let weakens = rule.increaseWeakens ? after > before : after < before
+            guard weakens else { return nil }
+            if rule.unit.isEmpty {
+                return "\(rule.label): \(after == 1 ? "on" : "off")"
+            }
+            return "\(rule.label): \(Int(before)) → \(Int(after)) \(rule.unit)"
+        }
     }
 }
 
@@ -248,6 +520,34 @@ struct Messages {
         "locked in. such determination.",
         "go time. much energy.",
     ]
+}
+
+// MARK: - Typing Challenge Words
+
+/// Word pool for the anti-impulse typing challenge that gates pausing the app
+/// and weakening its settings.
+enum ChallengeWords {
+    static let all: [String] = [
+        "about", "above", "actor", "adapt", "admit", "adopt", "after", "again",
+        "agree", "ahead", "alarm", "album", "alert", "alike", "alive", "allow",
+        "alone", "along", "among", "anger", "angle", "ankle", "apple", "apply",
+        "arena", "argue", "arise", "armor", "aroma", "array", "arrow", "asset",
+        "avoid", "awake", "award", "aware", "badge", "baker", "basic", "beach",
+        "began", "begin", "being", "below", "bench", "berry", "birth", "black",
+        "blade", "blame", "blank", "blend", "block", "board", "bonus", "boost",
+        "bound", "brain", "brand", "brave", "bread", "break", "brick", "brief",
+        "bring", "broad", "brown", "brush", "build", "bunch", "burst", "cabin",
+        "cable", "candle", "canyon", "carbon", "castle", "cattle", "cellar", "chance",
+        "change", "charge", "cherry", "choice", "circle", "clever", "closet", "cloud",
+        "coast", "coffee", "column", "common", "copper", "corner", "cotton", "county",
+        "cousin", "cradle", "crayon", "cream", "credit", "cricket", "crystal", "curtain",
+        "danger", "decade", "degree", "delight", "dinner", "dollar", "donkey", "double",
+        "dragon", "drawer", "eager", "early", "earth", "eight", "elbow", "empty",
+    ]
+
+    static func prompt(count: Int = 13) -> String {
+        Array(all.shuffled().prefix(count)).joined(separator: " ")
+    }
 }
 
 // MARK: - Doge Images
@@ -338,6 +638,12 @@ enum AppPhase {
     case alertShown
     case graceCountdown
     case nagging
+    case paused
+}
+
+/// Observable mirror of the runtime state the Settings UI needs to watch.
+final class RuntimeState: ObservableObject {
+    @Published var pausedUntil: Date?
 }
 
 // MARK: - Power Assertion Checker
@@ -920,22 +1226,118 @@ struct PillButton: View {
     }
 }
 
+// MARK: - Typing Challenge
+
+struct ChallengeRequest: Identifiable {
+    let id = UUID()
+    let title: String
+    let detail: String
+    let action: () -> Void
+}
+
+/// Deliberate-friction gate: type a run of random words exactly before a
+/// weakening action goes through. Paste and drag-drop are rejected.
+struct TypingChallengeView: View {
+    let title: String
+    let detail: String
+    let onSuccess: () -> Void
+    let onCancel: () -> Void
+
+    @State private var target = ChallengeWords.prompt()
+    @State private var input = ""
+    @State private var lastAccepted = ""
+
+    private var isMismatch: Bool {
+        !input.isEmpty && !target.hasPrefix(input) && input.trimmingCharacters(in: .whitespaces) != target
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .foregroundColor(Palette.suiInk)
+
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 12, weight: .regular, design: .rounded))
+                    .foregroundColor(Palette.suiGray)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Type these words exactly to continue:")
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .foregroundColor(Palette.suiInk)
+
+            Text(target)
+                .font(.system(size: 14, weight: .medium, design: .monospaced))
+                .foregroundColor(Palette.suiInk)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Palette.suiPaperDark)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            TextField("", text: $input)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 14, design: .monospaced))
+                .autocorrectionDisabled(true)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isMismatch ? Palette.suiPink : Color.clear, lineWidth: 2)
+                )
+                .onChange(of: input) { newValue in
+                    // Reject paste/drag: real typing grows by a couple of characters at most.
+                    if newValue.count > lastAccepted.count + 2 {
+                        input = lastAccepted
+                        return
+                    }
+                    lastAccepted = newValue
+                    if newValue.trimmingCharacters(in: .whitespaces) == target {
+                        onSuccess()
+                    }
+                }
+
+            HStack {
+                if isMismatch {
+                    Text("Typo — check the words above.")
+                        .font(.system(size: 11, weight: .regular, design: .rounded))
+                        .foregroundColor(Palette.suiPink)
+                }
+                Spacer()
+                Button("Cancel") { onCancel() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .background(Palette.suiPaper)
+    }
+}
+
 // MARK: - Settings Window
 
 class SettingsWindowController {
     private var window: NSWindow?
     private let settings: AppSettings
+    private let runtime: RuntimeState
+    private let onPause: (TimeInterval) -> Void
+    private let onResume: () -> Void
 
-    init(settings: AppSettings) {
+    init(settings: AppSettings, runtime: RuntimeState,
+         onPause: @escaping (TimeInterval) -> Void, onResume: @escaping () -> Void) {
         self.settings = settings
+        self.runtime = runtime
+        self.onPause = onPause
+        self.onResume = onResume
     }
 
     func show() {
+        let size = NSSize(width: 500, height: 680)
+        let view = SettingsView(settings: settings, runtime: runtime, onPause: onPause, onResume: onResume)
+            .frame(width: size.width, height: size.height)
+        let hostingView = NSHostingView(rootView: view)
+
         if window == nil {
-            let size = NSSize(width: 500, height: 610)
-            let view = SettingsView(settings: settings)
-                .frame(width: size.width, height: size.height)
-            let hostingView = NSHostingView(rootView: view)
             let win = NSWindow(
                 contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.titled, .closable, .miniaturizable],
@@ -943,12 +1345,13 @@ class SettingsWindowController {
                 defer: false
             )
             win.title = "So Break Settings"
-            win.contentView = hostingView
             win.isReleasedWhenClosed = false
             win.center()
             window = win
         }
 
+        // Rebuild the content on every show so an abandoned draft is discarded.
+        window?.contentView = hostingView
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -956,6 +1359,26 @@ class SettingsWindowController {
 
 struct SettingsView: View {
     @ObservedObject var settings: AppSettings
+    @ObservedObject var runtime: RuntimeState
+    let onPause: (TimeInterval) -> Void
+    let onResume: () -> Void
+
+    @State private var draft: SettingsSnapshot
+    @State private var challenge: ChallengeRequest?
+    @State private var pauseMinutes: Double = 180
+
+    init(settings: AppSettings, runtime: RuntimeState,
+         onPause: @escaping (TimeInterval) -> Void, onResume: @escaping () -> Void) {
+        self.settings = settings
+        self.runtime = runtime
+        self.onPause = onPause
+        self.onResume = onResume
+        _draft = State(initialValue: SettingsSnapshot(from: settings))
+    }
+
+    private var hasChanges: Bool {
+        draft != SettingsSnapshot(from: settings)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -966,51 +1389,55 @@ struct SettingsView: View {
                     SettingsSection(title: "Session") {
                         MinutesStepper(
                             title: "Break reminder after",
-                            value: $settings.workDurationMinutes,
+                            value: $draft.workDurationMinutes,
                             range: AppSettings.workDurationRange,
                             step: 5
                         )
                         MinutesStepper(
                             title: "Menu bar warning",
-                            value: $settings.amberLeadMinutes,
+                            value: $draft.amberLeadMinutes,
                             range: 0...30,
                             step: 1,
                             suffix: "before reminder"
                         )
-                        Toggle("Play reminder sounds", isOn: $settings.soundEnabled)
+                        Toggle("Play reminder sounds", isOn: $draft.soundEnabled)
                     }
 
                     SettingsSection(title: "Snooze") {
-                        MinutesStepper(title: "First snooze", value: $settings.firstSnoozeMinutes, range: 1...60, step: 1)
-                        MinutesStepper(title: "Second snooze", value: $settings.secondSnoozeMinutes, range: 1...60, step: 1)
-                        MinutesStepper(title: "Later snoozes", value: $settings.laterSnoozeMinutes, range: 1...30, step: 1)
-                        SecondsStepper(title: "First snooze unlock delay", value: $settings.firstSnoozeConfirmationSeconds, range: 0...30, step: 1)
-                        SecondsStepper(title: "Later snooze unlock delay", value: $settings.repeatedSnoozeConfirmationSeconds, range: 0...30, step: 1)
+                        MinutesStepper(title: "First snooze", value: $draft.firstSnoozeMinutes, range: 1...60, step: 1)
+                        MinutesStepper(title: "Second snooze", value: $draft.secondSnoozeMinutes, range: 1...60, step: 1)
+                        MinutesStepper(title: "Later snoozes", value: $draft.laterSnoozeMinutes, range: 1...30, step: 1)
+                        SecondsStepper(title: "First snooze unlock delay", value: $draft.firstSnoozeConfirmationSeconds, range: 0...30, step: 1)
+                        SecondsStepper(title: "Later snooze unlock delay", value: $draft.repeatedSnoozeConfirmationSeconds, range: 0...30, step: 1)
                     }
 
                     SettingsSection(title: "Break") {
-                        MinutesStepper(title: "Wrap-up countdown", value: $settings.wrapUpMinutes, range: 1...15, step: 1)
-                        MinutesStepper(title: "Extra time button", value: $settings.finalExtensionMinutes, range: 1...10, step: 1)
+                        MinutesStepper(title: "Wrap-up countdown", value: $draft.wrapUpMinutes, range: 1...15, step: 1)
+                        MinutesStepper(title: "Extra time button", value: $draft.finalExtensionMinutes, range: 1...10, step: 1)
                         MinutesStepper(
                             title: "Reset after screen locked for",
-                            value: $settings.lockResetMinutes,
-                            range: 1...30,
+                            value: $draft.lockResetMinutes,
+                            range: AppSettings.lockResetRange,
                             step: 1
                         )
                     }
 
                     SettingsSection(title: "Media and timers") {
-                        Toggle("Defer reminders during video or calls", isOn: $settings.mediaDeferralEnabled)
+                        Toggle("Defer reminders during video or calls", isOn: $draft.mediaDeferralEnabled)
                         MinutesStepper(
                             title: "Wait after media stops",
-                            value: $settings.mediaHoldoffMinutes,
+                            value: $draft.mediaHoldoffMinutes,
                             range: 0...15,
                             step: 1
                         )
-                        .disabled(!settings.mediaDeferralEnabled)
-                        .opacity(settings.mediaDeferralEnabled ? 1 : 0.45)
-                        MinutesStepper(title: "Short focus timer", value: $settings.shortPomodoroMinutes, range: 5...90, step: 5)
-                        MinutesStepper(title: "Long focus timer", value: $settings.longPomodoroMinutes, range: 5...120, step: 5)
+                        .disabled(!draft.mediaDeferralEnabled)
+                        .opacity(draft.mediaDeferralEnabled ? 1 : 0.45)
+                        MinutesStepper(title: "Short focus timer", value: $draft.shortPomodoroMinutes, range: 5...90, step: 5)
+                        MinutesStepper(title: "Long focus timer", value: $draft.longPomodoroMinutes, range: 5...120, step: 5)
+                    }
+
+                    SettingsSection(title: "Pause") {
+                        pauseControls
                     }
                 }
                 .padding(24)
@@ -1020,6 +1447,77 @@ struct SettingsView: View {
         }
         .background(Palette.suiPaper)
         .foregroundColor(Palette.suiInk)
+        .sheet(item: $challenge) { request in
+            TypingChallengeView(
+                title: request.title,
+                detail: request.detail,
+                onSuccess: {
+                    request.action()
+                    challenge = nil
+                },
+                onCancel: { challenge = nil }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var pauseControls: some View {
+        if let until = runtime.pausedUntil {
+            HStack {
+                Text("Paused until \(SoBreakController.pauseTimeFormatter.string(from: until))")
+                    .font(.system(size: 13, weight: .regular, design: .rounded))
+                Spacer()
+                Button("Resume") { onResume() }
+                    .buttonStyle(.bordered)
+            }
+        } else {
+            HStack(spacing: 12) {
+                Text("Duration")
+                    .font(.system(size: 13, weight: .regular, design: .rounded))
+                Spacer()
+                Picker("", selection: $pauseMinutes) {
+                    Text("30 min").tag(30.0)
+                    Text("1 h").tag(60.0)
+                    Text("2 h").tag(120.0)
+                    Text("3 h").tag(180.0)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 230)
+            }
+            HStack {
+                Text("Pausing needs the typing challenge. Resuming is always free.")
+                    .font(.system(size: 11, weight: .regular, design: .rounded))
+                    .foregroundColor(Palette.suiGray)
+                Spacer()
+                Button("Pause…") {
+                    challenge = ChallengeRequest(
+                        title: "Pause So Break",
+                        detail: "All reminders stop for \(Self.formatPause(pauseMinutes)), then restart automatically.",
+                        action: { onPause(pauseMinutes * 60) }
+                    )
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private static func formatPause(_ minutes: Double) -> String {
+        minutes < 60 ? "\(Int(minutes)) minutes" : (minutes == 60 ? "1 hour" : "\(Int(minutes / 60)) hours")
+    }
+
+    private func save() {
+        let current = SettingsSnapshot(from: settings)
+        let weakening = SettingsGate.weakeningChanges(from: current, to: draft)
+        if weakening.isEmpty {
+            draft.apply(to: settings)
+            return
+        }
+        challenge = ChallengeRequest(
+            title: "Confirm weaker protection",
+            detail: weakening.map { "• \($0)" }.joined(separator: "\n"),
+            action: { draft.apply(to: settings) }
+        )
     }
 
     private var header: some View {
@@ -1027,7 +1525,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Settings")
                     .font(.system(size: 24, weight: .semibold, design: .rounded))
-                Text("Tune the reminder cadence without restarting the app.")
+                Text("Changes apply when you save.")
                     .font(.system(size: 13, weight: .regular, design: .rounded))
                     .foregroundColor(Palette.suiGray)
             }
@@ -1042,15 +1540,21 @@ struct SettingsView: View {
     private var footer: some View {
         HStack {
             Button("Reset defaults") {
-                settings.resetToDefaults()
+                draft = .defaults
             }
             .buttonStyle(.bordered)
 
             Spacer()
 
-            Text("Changes apply to the next reminder cycle.")
-                .font(.system(size: 12, weight: .regular, design: .rounded))
-                .foregroundColor(Palette.suiGray)
+            if hasChanges {
+                Text("Unsaved changes")
+                    .font(.system(size: 12, weight: .regular, design: .rounded))
+                    .foregroundColor(Palette.suiGray)
+            }
+
+            Button("Save") { save() }
+                .buttonStyle(.borderedProminent)
+                .disabled(!hasChanges)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 14)
@@ -1148,7 +1652,12 @@ class SoBreakController: NSObject {
     private var statusItem: NSStatusItem!
     private var overlayController = OverlayWindowController()
     private let settings = AppSettings.shared
-    private lazy var settingsWindowController = SettingsWindowController(settings: settings)
+    private lazy var settingsWindowController = SettingsWindowController(
+        settings: settings,
+        runtime: runtimeState,
+        onPause: { [weak self] duration in self?.pause(for: duration) },
+        onResume: { [weak self] in self?.resumeFromPause() }
+    )
     private var settingsCancellable: AnyCancellable?
     private var dimWindows: [NSWindow] = []
 
@@ -1157,15 +1666,21 @@ class SoBreakController: NSObject {
     private var snoozeCount: Int = 0
     private var snoozeUntil: Date?
     private var mediaHoldoffEndedAt: Date?
+    private var alertPendingSince: Date?
     private var graceStartTime: Date?
     private var graceDuration: TimeInterval = Config.gracePeriod
     private var customWorkDuration: TimeInterval?
+    private var pomodoroStartTime: Date?
     private var activeWorkDuration: TimeInterval?
     private var activeAmberLeadTime: TimeInterval?
 
-    /// The active work duration — custom pomodoro or default 60 min.
+    /// The active work duration. A pomodoro adds a second deadline but can only
+    /// bring the break forward — never push it past the base work duration.
     private var effectiveWorkDuration: TimeInterval {
-        customWorkDuration ?? activeWorkDuration ?? settings.workDuration
+        let base = activeWorkDuration ?? settings.workDuration
+        guard let pStart = pomodoroStartTime, let pDur = customWorkDuration,
+              let wStart = workStartTime else { return base }
+        return min(base, pStart.timeIntervalSince(wStart) + pDur)
     }
 
     /// Amber warning starts before the effective deadline.
@@ -1190,13 +1705,108 @@ class SoBreakController: NSObject {
     private static let repeatedFiveMoreDelay: TimeInterval = 10
     private var lockedAt: Date?
 
+    let runtimeState = RuntimeState()
+    private var pausedUntil: Date? {
+        get { runtimeState.pausedUntil }
+        set { runtimeState.pausedUntil = newValue }
+    }
+    static let maxPauseDuration: TimeInterval = 3 * 3600
+
     func start() {
         observeSettings()
         setupMenuBar()
         setupNotifications()
         setupTimers()
         setupGlobalHotkey()
-        startWorking()
+        if !restorePersistedState() {
+            startWorking()
+        }
+    }
+
+    // MARK: - State Persistence
+
+    private func persistState() {
+        var state = PersistedState()
+        state.workStartTime = workStartTime
+        state.snoozeCount = snoozeCount
+        state.snoozeUntil = snoozeUntil
+        state.activeWorkDuration = activeWorkDuration
+        state.activeAmberLeadTime = activeAmberLeadTime
+        state.pomodoroStart = pomodoroStartTime
+        state.pomodoroDuration = customWorkDuration
+        state.alertPendingSince = alertPendingSince
+        state.fiveMoreClickCount = fiveMoreClickCount
+        state.coarsePhase = coarsePhase(for: phase)
+        state.lockedAt = lockedAt
+        state.pausedUntil = pausedUntil
+        state.lastAliveAt = Date()
+        state.save()
+    }
+
+    private func coarsePhase(for phase: AppPhase) -> PersistedState.CoarsePhase {
+        switch phase {
+        case .idle, .working, .paused: return .working
+        case .alertPending, .alertShown: return .alert
+        case .graceCountdown: return .grace
+        case .nagging: return .nagging
+        }
+    }
+
+    /// Restores persisted enforcement state at launch. Returns false when a
+    /// fresh cycle should start instead.
+    private func restorePersistedState() -> Bool {
+        let saved = PersistedState.load()
+        let now = Date()
+
+        // Pause survives relaunch regardless of everything else.
+        if let until = saved.pausedUntil, until > now {
+            pausedUntil = until
+            lockedAt = saved.lockedAt  // pause expiry must keep waiting for a real unlock
+            phase = .paused
+            NSLog("[SoBreak] Restored pause until \(until)")
+            updatePomodoroMenuItems()
+            updateMenuBarDisplay()
+            persistState()
+            return true
+        }
+
+        let decision = PersistedState.launchDecision(
+            now: now,
+            lastAliveAt: saved.lastAliveAt,
+            lockedAt: saved.lockedAt,
+            workStartTime: saved.workStartTime,
+            lockResetThreshold: settings.lockResetThreshold
+        )
+        guard case .resume(let shift) = decision, let start = saved.workStartTime else {
+            return false
+        }
+
+        workStartTime = start.addingTimeInterval(shift)
+        snoozeCount = saved.snoozeCount
+        snoozeUntil = saved.snoozeUntil
+        activeWorkDuration = saved.activeWorkDuration
+        activeAmberLeadTime = saved.activeAmberLeadTime
+        pomodoroStartTime = saved.pomodoroStart
+        customWorkDuration = saved.pomodoroDuration
+        alertPendingSince = saved.alertPendingSince
+        fiveMoreClickCount = saved.fiveMoreClickCount
+        lockedAt = nil
+        phase = .working
+        NSLog("[SoBreak] Restored state after relaunch (elapsed: \(Int(now.timeIntervalSince(workStartTime!)))s, snoozes: \(snoozeCount), phase was: \(saved.coarsePhase.rawValue))")
+
+        switch saved.coarsePhase {
+        case .grace, .nagging:
+            // Killing the app mid-nag must not demote back to a snoozable alert.
+            showNag()
+        case .working, .alert:
+            // An overdue break re-fires via tick() within a second.
+            break
+        }
+
+        updatePomodoroMenuItems()
+        updateMenuBarDisplay()
+        persistState()
+        return true
     }
 
     private func observeSettings() {
@@ -1247,10 +1857,11 @@ class SoBreakController: NSObject {
         cancelPomo.isHidden = true
         menu.addItem(cancelPomo)
 
-        menu.addItem(NSMenuItem.separator())
-        let quitItem = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
+        let resumeItem = NSMenuItem(title: "Resume reminders", action: #selector(resumeFromPause), keyEquivalent: "")
+        resumeItem.target = self
+        resumeItem.tag = 300
+        resumeItem.isHidden = true
+        menu.addItem(resumeItem)
 
         self.statusItem.menu = menu
     }
@@ -1324,8 +1935,25 @@ class SoBreakController: NSObject {
                 attributes: [.foregroundColor: NSColor.systemRed, .font: NSFont.systemFont(ofSize: 14, weight: .bold)]
             )
             updateStatusMenuItem("Break overdue!")
+
+        case .paused:
+            button.title = "⏸"
+            if let until = pausedUntil {
+                updateStatusMenuItem("Paused until \(Self.pauseTimeFormatter.string(from: until))")
+            } else {
+                updateStatusMenuItem("Paused")
+            }
         }
+
+        updatePomodoroMenuItems()
     }
+
+    static let pauseTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        return formatter
+    }()
 
     private func updateStatusMenuItem(_ text: String) {
         if let menu = statusItem.menu, let item = menu.item(withTag: 100) {
@@ -1381,7 +2009,13 @@ class SoBreakController: NSObject {
         NSLog("[SoBreak] Screen unlocked")
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            let lockDuration = self.lockedAt.map { Date().timeIntervalSince($0) } ?? .infinity
+            guard self.phase != .paused else {
+                self.lockedAt = nil
+                self.persistState()
+                return
+            }
+            // Unknown lock duration must preserve the counter, never reset it.
+            let lockDuration = self.lockedAt.map { Date().timeIntervalSince($0) } ?? 0
             self.lockedAt = nil
 
             if lockDuration >= settings.lockResetThreshold {
@@ -1389,6 +2023,7 @@ class SoBreakController: NSObject {
                 self.workStartTime = nil
                 self.activeWorkDuration = nil
                 self.activeAmberLeadTime = nil
+                self.alertPendingSince = nil
             } else if let start = self.workStartTime {
                 NSLog("[SoBreak] Locked for \(Int(lockDuration))s — preserving break counter")
                 self.workStartTime = start.addingTimeInterval(lockDuration)
@@ -1401,6 +2036,12 @@ class SoBreakController: NSObject {
         NSLog("[SoBreak] Screen locked — pausing timers")
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            guard self.phase != .paused else {
+                // Stay paused; just remember the lock so pause expiry can wait for unlock.
+                self.lockedAt = Date()
+                self.persistState()
+                return
+            }
             self.lockedAt = Date()
             self.cancelAllTimers()
             self.overlayController.dismiss()
@@ -1412,8 +2053,10 @@ class SoBreakController: NSObject {
             self.mediaHoldoffEndedAt = nil
             self.graceStartTime = nil
             self.customWorkDuration = nil
+            self.pomodoroStartTime = nil
             self.updatePomodoroMenuItems()
             self.updateMenuBarDisplay()
+            self.persistState()
         }
     }
 
@@ -1514,13 +2157,17 @@ class SoBreakController: NSObject {
         snoozeCount = 0
         snoozeUntil = nil
         mediaHoldoffEndedAt = nil
+        // alertPendingSince deliberately survives: a short lock/unlock or relaunch
+        // must not restart the media-deferral cap window.
         graceStartTime = nil
+        customWorkDuration = nil
+        pomodoroStartTime = nil
         snoozeUnlockAt = nil
         pendingSnoozeDuration = nil
         fiveMoreUnlockAt = nil
         fiveMoreClickCount = 0
         if activeWorkDuration == nil {
-            activeWorkDuration = effectiveWorkDuration
+            activeWorkDuration = settings.workDuration
             activeAmberLeadTime = settings.amberLeadTime
         }
         overlayController.isSnoozeEnabled = true
@@ -1529,10 +2176,23 @@ class SoBreakController: NSObject {
         overlayController.showSnooze = true
         overlayController.snoozeLabel = snoozeReadyLabel
         NSLog("[SoBreak] Started working, timer from \(workStartTime!)")
+        updatePomodoroMenuItems()
         updateMenuBarDisplay()
+        persistState()
     }
 
     private func tick() {
+        PersistedState.writeHeartbeat()
+
+        if phase == .paused {
+            if let until = pausedUntil, Date() >= until {
+                resumeFromPause()
+            } else {
+                updateMenuBarDisplay()
+            }
+            return
+        }
+
         updateMenuBarDisplay()
 
         if phase == .alertShown {
@@ -1565,6 +2225,8 @@ class SoBreakController: NSObject {
                     }
                     phase = .alertPending
                     mediaHoldoffEndedAt = nil
+                    if alertPendingSince == nil { alertPendingSince = Date() }
+                    persistState()
                 } else {
                     showBreakAlert()
                 }
@@ -1576,6 +2238,13 @@ class SoBreakController: NSObject {
         guard phase == .alertPending else { return }
 
         guard settings.mediaDeferralEnabled else {
+            showBreakAlert()
+            return
+        }
+
+        // Media can defer a due break for only so long — then it fires anyway.
+        if let since = alertPendingSince, Date().timeIntervalSince(since) >= Config.maxMediaDeferral {
+            NSLog("[SoBreak] Media deferral cap reached — showing alert anyway")
             showBreakAlert()
             return
         }
@@ -1606,6 +2275,12 @@ class SoBreakController: NSObject {
         NSLog("[SoBreak] Showing break alert (snoozeCount: \(snoozeCount))")
         phase = .alertShown
         mediaHoldoffEndedAt = nil
+        alertPendingSince = nil
+        snoozeUntil = nil
+        // Any running pomodoro is spent once the break fires.
+        customWorkDuration = nil
+        pomodoroStartTime = nil
+        updatePomodoroMenuItems()
 
         let elapsed = workStartTime.map { Int(Date().timeIntervalSince($0)) / 60 } ?? 0
 
@@ -1656,6 +2331,7 @@ class SoBreakController: NSObject {
         showDim(opacity: 0.4, blocking: true)
         overlayController.show(playSound: settings.soundEnabled, position: .center)
         updateMenuBarDisplay()
+        persistState()
     }
 
     // MARK: - Snooze
@@ -1687,6 +2363,8 @@ class SoBreakController: NSObject {
                 NSLog("[SoBreak] Media active after snooze — deferring alert")
                 self.phase = .alertPending
                 self.mediaHoldoffEndedAt = nil
+                if self.alertPendingSince == nil { self.alertPendingSince = Date() }
+                self.persistState()
             } else {
                 NSLog("[SoBreak] No media active — showing break alert")
                 self.showBreakAlert()
@@ -1694,6 +2372,7 @@ class SoBreakController: NSObject {
         }
 
         updateMenuBarDisplay()
+        persistState()
     }
 
     // MARK: - Take a Break (Grace Period)
@@ -1726,6 +2405,7 @@ class SoBreakController: NSObject {
         showDim(opacity: 0.1)
         overlayController.show(playSound: false, position: .top)
         updateMenuBarDisplay()
+        persistState()
     }
 
     // MARK: - Nag
@@ -1759,6 +2439,7 @@ class SoBreakController: NSObject {
         showDim(opacity: 0.4, blocking: true)
         overlayController.show(playSound: settings.soundEnabled, position: .center)
         updateMenuBarDisplay()
+        persistState()
     }
 
     private func fiveMoreMinutes() {
@@ -1794,6 +2475,52 @@ class SoBreakController: NSObject {
         showDim(opacity: 0.1)
         overlayController.show(playSound: false, position: .top)
         updateMenuBarDisplay()
+        persistState()
+    }
+
+    // MARK: - Pause
+
+    /// Fully pauses enforcement, only reachable through the typing challenge.
+    /// Capped at 3 hours; survives relaunch; resumable at any time.
+    func pause(for duration: TimeInterval) {
+        let capped = min(max(duration, 60), Self.maxPauseDuration)
+        NSLog("[SoBreak] Paused for \(Int(capped / 60)) min")
+        cancelAllTimers()
+        hideDim()
+        overlayController.dismiss()
+        phase = .paused
+        pausedUntil = Date().addingTimeInterval(capped)
+        workStartTime = nil
+        snoozeCount = 0
+        snoozeUntil = nil
+        mediaHoldoffEndedAt = nil
+        alertPendingSince = nil
+        graceStartTime = nil
+        customWorkDuration = nil
+        pomodoroStartTime = nil
+        activeWorkDuration = nil
+        activeAmberLeadTime = nil
+        snoozeUnlockAt = nil
+        pendingSnoozeDuration = nil
+        fiveMoreUnlockAt = nil
+        fiveMoreClickCount = 0
+        updatePomodoroMenuItems()
+        updateMenuBarDisplay()
+        persistState()
+    }
+
+    @objc func resumeFromPause() {
+        guard phase == .paused else { return }
+        NSLog("[SoBreak] Resumed from pause")
+        pausedUntil = nil
+        if lockedAt != nil {
+            // Pause expired while the screen is locked — wait for unlock.
+            phase = .idle
+            updateMenuBarDisplay()
+            persistState()
+            return
+        }
+        startWorking()
     }
 
     // MARK: - Screen Dim
@@ -1912,7 +2639,9 @@ class SoBreakController: NSObject {
     // MARK: - Global Hotkeys
 
     private var hotkeyRefs: [EventHotKeyRef?] = []
+    #if DEBUG
     private var debugPreviewStep: Int = -1
+    #endif
 
     private func setupGlobalHotkey() {
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -1932,10 +2661,13 @@ class SoBreakController: NSObject {
                 switch hotkeyID.id {
                 case 1: // Cmd+Option+T — start short pomodoro
                     let minutes = controller.settings.shortPomodoroMinutesInt
-                    controller.startPomodoro(minutes: minutes)
-                    controller.showConfirmationToast("\(minutes) min timer started")
+                    if controller.startPomodoro(minutes: minutes) {
+                        controller.showConfirmationToast("\(minutes) min timer started")
+                    }
+                #if DEBUG
                 case 2: // Cmd+Option+D — cycle debug preview
                     controller.cycleDebugPreview()
+                #endif
                 default:
                     break
                 }
@@ -1951,17 +2683,22 @@ class SoBreakController: NSObject {
         RegisterEventHotKey(UInt32(kVK_ANSI_T), modifiers, id1, GetApplicationEventTarget(), 0, &ref1)
         hotkeyRefs.append(ref1)
 
-        // Hotkey 2: Cmd+Option+D — debug preview
+        #if DEBUG
+        // Hotkey 2: Cmd+Option+D — debug preview (debug builds only)
         var ref2: EventHotKeyRef?
         let id2 = EventHotKeyID(signature: OSType(0x5442524B), id: 2)
         RegisterEventHotKey(UInt32(kVK_ANSI_D), modifiers, id2, GetApplicationEventTarget(), 0, &ref2)
         hotkeyRefs.append(ref2)
 
         NSLog("[SoBreak] Registered global hotkeys: Cmd+Option+T (short pomodoro), Cmd+Option+D (debug preview)")
+        #else
+        NSLog("[SoBreak] Registered global hotkey: Cmd+Option+T (short pomodoro)")
+        #endif
     }
 
     // MARK: - Debug Preview (Cmd+Option+D)
 
+    #if DEBUG
     func cycleDebugPreview() {
         debugPreviewStep += 1
         if debugPreviewStep > 5 { debugPreviewStep = 0 }
@@ -2011,6 +2748,7 @@ class SoBreakController: NSObject {
 
         NSLog("[SoBreak] Debug preview step \(debugPreviewStep): \(stepName)")
     }
+    #endif
 
     func showConfirmationToast(_ text: String) {
         confirmationWindow?.orderOut(nil)
@@ -2082,74 +2820,60 @@ class SoBreakController: NSObject {
 
     @objc private func startPomodoroShort() {
         let minutes = settings.shortPomodoroMinutesInt
-        startPomodoro(minutes: minutes)
-        showConfirmationToast("\(minutes) min timer started")
+        if startPomodoro(minutes: minutes) {
+            showConfirmationToast("\(minutes) min timer started")
+        }
     }
 
     @objc private func startPomodoroLong() {
         let minutes = settings.longPomodoroMinutesInt
-        startPomodoro(minutes: minutes)
-        showConfirmationToast("\(minutes) min timer started")
+        if startPomodoro(minutes: minutes) {
+            showConfirmationToast("\(minutes) min timer started")
+        }
     }
 
-    func startPomodoro(minutes: Int) {
-        let duration = TimeInterval(minutes * 60)
-        customWorkDuration = duration
-        activeWorkDuration = duration
-        activeAmberLeadTime = settings.amberLeadTime
-        cancelAllTimers()
-        hideDim()
-        overlayController.dismiss()
-        phase = .working
-        workStartTime = Date()
-        snoozeCount = 0
-        snoozeUntil = nil
-        graceStartTime = nil
-        snoozeUnlockAt = nil
-        fiveMoreUnlockAt = nil
-        fiveMoreClickCount = 0
+    /// Starts a focus timer. The timer is a second, earlier deadline only — it
+    /// never resets the break clock, and it can't be started once a break is due.
+    @discardableResult
+    func startPomodoro(minutes: Int) -> Bool {
+        guard phase == .working else {
+            NSLog("[SoBreak] Pomodoro request ignored — not in working phase")
+            return false
+        }
+        pomodoroStartTime = Date()
+        customWorkDuration = TimeInterval(minutes * 60)
         NSLog("[SoBreak] Started \(minutes) min pomodoro timer")
         updatePomodoroMenuItems()
         updateMenuBarDisplay()
+        persistState()
+        return true
     }
 
     @objc private func cancelPomodoro() {
+        pomodoroStartTime = nil
         customWorkDuration = nil
-        activeWorkDuration = settings.workDuration
-        activeAmberLeadTime = settings.amberLeadTime
-        cancelAllTimers()
-        hideDim()
-        overlayController.dismiss()
-        phase = .working
-        workStartTime = Date()
-        snoozeCount = 0
-        snoozeUntil = nil
-        graceStartTime = nil
-        snoozeUnlockAt = nil
-        fiveMoreUnlockAt = nil
-        fiveMoreClickCount = 0
-        NSLog("[SoBreak] Cancelled pomodoro, back to default 60 min timer")
+        NSLog("[SoBreak] Cancelled pomodoro, back to base work timer")
         updatePomodoroMenuItems()
         updateMenuBarDisplay()
+        persistState()
     }
 
     private func updatePomodoroMenuItems() {
         guard let menu = statusItem.menu else { return }
         let hasCustom = customWorkDuration != nil
+        let canStart = phase == .working
         menu.item(withTag: 200)?.title = "Start \(settings.shortPomodoroMinutesInt) min timer"
         menu.item(withTag: 201)?.title = "Start \(settings.longPomodoroMinutesInt) min timer"
-        menu.item(withTag: 200)?.isHidden = hasCustom
-        menu.item(withTag: 201)?.isHidden = hasCustom
+        menu.item(withTag: 200)?.isHidden = hasCustom || !canStart
+        menu.item(withTag: 201)?.isHidden = hasCustom || !canStart
         menu.item(withTag: 202)?.isHidden = !hasCustom // "Cancel timer"
+        menu.item(withTag: 300)?.isHidden = phase != .paused // "Resume reminders"
         if hasCustom {
             let mins = Int(customWorkDuration! / 60)
             menu.item(withTag: 202)?.title = "Cancel \(mins) min timer"
         }
     }
 
-    @objc private func quitApp() {
-        NSApplication.shared.terminate(nil)
-    }
 }
 
 // MARK: - App Delegate

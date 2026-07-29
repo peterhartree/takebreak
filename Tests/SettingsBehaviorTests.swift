@@ -38,6 +38,14 @@ struct SettingsBehaviorTestRunner {
             ("reset restores defaults", testReset),
             ("amber lead clamps below work duration", testAmberLeadClamp),
             ("corrupted numeric defaults are sanitised", testCorruptedDefaults),
+            ("lock reset floor clamps to 5 minutes", testLockResetFloor),
+            ("weakening classifier flags weakening changes", testWeakeningClassifier),
+            ("weakening classifier ignores strengthening changes", testStrengtheningChanges),
+            ("launch decision resumes after quick relaunch", testLaunchDecisionQuickRelaunch),
+            ("launch decision resets after long dead gap", testLaunchDecisionLongGap),
+            ("launch decision handles locked-at-death cases", testLaunchDecisionLocked),
+            ("launch decision resets on missing or bad state", testLaunchDecisionBadState),
+            ("challenge prompt draws distinct known words", testChallengePrompt),
         ]
 
         var passed = 0
@@ -128,5 +136,127 @@ struct SettingsBehaviorTestRunner {
         try expectClose(settings.snoozeDuration, 60, "Negative snooze clamps to lower bound")
         try expectClose(settings.mediaHoldoffReleaseDelay, 900, "Huge media holdoff clamps to upper bound")
         try expect(settings.shortPomodoroMinutesInt > 0, "Pomodoro minutes remain positive")
+    }
+
+    static func testLockResetFloor() throws {
+        let defaults = isolatedDefaults()
+        defaults.set(1, forKey: "settings.lockResetMinutes")
+
+        let settings = AppSettings(defaults: defaults)
+        try expectClose(settings.lockResetMinutes, 5, "Stored 1 min clamps to the 5 min floor")
+        try expectClose(settings.lockResetThreshold, 300, "Threshold respects the floor in seconds")
+    }
+
+    static func testWeakeningClassifier() throws {
+        let base = SettingsSnapshot(from: AppSettings(defaults: isolatedDefaults()))
+
+        var draft = base
+        draft.workDurationMinutes += 30
+        draft.firstSnoozeConfirmationSeconds -= 2
+        draft.soundEnabled = false
+        let changes = SettingsGate.weakeningChanges(from: base, to: draft)
+        try expectEqual(changes.count, 3, "Three weakening changes flagged")
+        try expect(changes.contains { $0.hasPrefix("Break reminder after") }, "Longer work duration weakens")
+        try expect(changes.contains { $0.hasPrefix("First snooze unlock delay") }, "Shorter unlock delay weakens")
+        try expect(changes.contains { $0.hasPrefix("Play reminder sounds") }, "Disabling sound weakens")
+
+        var toggleDraft = base
+        toggleDraft.mediaDeferralEnabled = true
+        var noDeferral = base
+        noDeferral.mediaDeferralEnabled = false
+        let toggleChanges = SettingsGate.weakeningChanges(from: noDeferral, to: toggleDraft)
+        try expectEqual(toggleChanges.count, 1, "Enabling media deferral weakens")
+    }
+
+    static func testStrengtheningChanges() throws {
+        let base = SettingsSnapshot(from: AppSettings(defaults: isolatedDefaults()))
+
+        var draft = base
+        draft.workDurationMinutes -= 20
+        draft.firstSnoozeMinutes -= 5
+        draft.firstSnoozeConfirmationSeconds += 10
+        draft.lockResetMinutes += 5
+        draft.amberLeadMinutes += 10  // ungated either way
+        let changes = SettingsGate.weakeningChanges(from: base, to: draft)
+        try expectEqual(changes.count, 0, "Strengthening and neutral changes need no challenge")
+
+        let unchanged = SettingsGate.weakeningChanges(from: base, to: base)
+        try expectEqual(unchanged.count, 0, "No changes, no challenge")
+    }
+
+    static func testLaunchDecisionQuickRelaunch() throws {
+        let now = Date()
+        let decision = PersistedState.launchDecision(
+            now: now,
+            lastAliveAt: now.addingTimeInterval(-3),
+            lockedAt: nil,
+            workStartTime: now.addingTimeInterval(-1800),
+            lockResetThreshold: 300
+        )
+        try expectEqual(decision, .resume(shiftWorkStartBy: 0), "Quick kill/relaunch resumes unshifted")
+    }
+
+    static func testLaunchDecisionLongGap() throws {
+        let now = Date()
+        let decision = PersistedState.launchDecision(
+            now: now,
+            lastAliveAt: now.addingTimeInterval(-600),
+            lockedAt: nil,
+            workStartTime: now.addingTimeInterval(-4000),
+            lockResetThreshold: 300
+        )
+        try expectEqual(decision, .fresh, "Dead ≥ threshold counts as a break")
+    }
+
+    static func testLaunchDecisionLocked() throws {
+        let now = Date()
+
+        let shortLock = PersistedState.launchDecision(
+            now: now,
+            lastAliveAt: now.addingTimeInterval(-100),
+            lockedAt: now.addingTimeInterval(-100),
+            workStartTime: now.addingTimeInterval(-1800),
+            lockResetThreshold: 300
+        )
+        try expectEqual(shortLock, .resume(shiftWorkStartBy: 100), "Short lock credits locked time back")
+
+        let longLock = PersistedState.launchDecision(
+            now: now,
+            lastAliveAt: now.addingTimeInterval(-30),
+            lockedAt: now.addingTimeInterval(-900),
+            workStartTime: now.addingTimeInterval(-3000),
+            lockResetThreshold: 300
+        )
+        try expectEqual(longLock, .fresh, "Long lock counts as the break")
+    }
+
+    static func testLaunchDecisionBadState() throws {
+        let now = Date()
+
+        try expectEqual(
+            PersistedState.launchDecision(now: now, lastAliveAt: now, lockedAt: nil,
+                                          workStartTime: nil, lockResetThreshold: 300),
+            .fresh, "No persisted work start means fresh")
+
+        try expectEqual(
+            PersistedState.launchDecision(now: now, lastAliveAt: now, lockedAt: nil,
+                                          workStartTime: now.addingTimeInterval(600), lockResetThreshold: 300),
+            .fresh, "Clock rollback means fresh")
+
+        try expectEqual(
+            PersistedState.launchDecision(now: now, lastAliveAt: nil, lockedAt: nil,
+                                          workStartTime: now.addingTimeInterval(-600), lockResetThreshold: 300),
+            .fresh, "Missing heartbeat means fresh")
+    }
+
+    static func testChallengePrompt() throws {
+        let prompt = ChallengeWords.prompt(count: 13)
+        let words = prompt.split(separator: " ").map(String.init)
+        try expectEqual(words.count, 13, "Prompt has the requested word count")
+        try expectEqual(Set(words).count, 13, "Prompt words are distinct")
+        for word in words {
+            try expect(ChallengeWords.all.contains(word), "Word \(word) comes from the pool")
+        }
+        try expect(prompt.count >= 60, "Prompt is long enough to take real typing effort")
     }
 }

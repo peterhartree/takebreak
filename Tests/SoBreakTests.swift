@@ -235,10 +235,66 @@ test("Settings window is available from the menu") {
 test("Session durations are settings-backed") {
     let source = sourceFileContents()
     assertTrue(source.contains("final class AppSettings: ObservableObject"), "Settings should be observable and persisted")
-    assertTrue(source.contains("customWorkDuration ?? activeWorkDuration ?? settings.workDuration"), "Default work duration should use a settings-backed cycle snapshot")
+    assertTrue(source.contains("let base = activeWorkDuration ?? settings.workDuration"), "Default work duration should use a settings-backed cycle snapshot")
+    assertTrue(source.contains("min(base, pStart.timeIntervalSince(wStart) + pDur)"), "A pomodoro deadline must only ever bring the break forward")
     assertTrue(source.contains("activeAmberLeadTime ?? settings.amberLeadTime"), "Amber warning should use a settings-backed cycle snapshot")
     assertTrue(source.contains("graceDuration = settings.gracePeriod"), "Wrap-up countdown should use settings")
     assertTrue(source.contains("graceDuration = settings.finalExtension"), "Extra time countdown should use settings")
+}
+
+// MARK: - Hardening Tests
+
+test("Quit menu item is gone") {
+    let source = sourceFileContents()
+    assertTrue(!source.contains("NSMenuItem(title: \"Quit\""), "Menu must not expose a Quit item")
+    assertTrue(!source.contains("terminate(nil)"), "App must not terminate itself on user action")
+}
+
+test("Debug preview hotkey is compiled out of release builds") {
+    let source = sourceFileContents()
+    if let debugRange = source.range(of: "func cycleDebugPreview()") {
+        let before = source[..<debugRange.lowerBound]
+        let lastConditional = before.range(of: "#if DEBUG", options: .backwards)
+        let lastEndif = before.range(of: "#endif", options: .backwards)
+        var guarded = false
+        if let lastConditional {
+            guarded = lastEndif == nil || lastEndif!.lowerBound < lastConditional.lowerBound
+        }
+        assertTrue(guarded, "cycleDebugPreview must sit inside an #if DEBUG block")
+    } else {
+        assertTrue(false, "cycleDebugPreview should still exist for debug builds")
+    }
+}
+
+test("Pomodoro cannot escape a due break") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("guard phase == .working else"), "Pomodoro start must be phase-guarded")
+    assertTrue(!source.contains("workStartTime = Date()\n        snoozeCount = 0"), "Pomodoro must not reset the break clock")
+}
+
+test("Media deferral is capped") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("maxMediaDeferral"), "Config should define a media deferral cap")
+    assertTrue(source.contains("Media deferral cap reached — showing alert anyway"), "checkAssertions should enforce the cap")
+    assertTrue(source.contains("state.alertPendingSince = alertPendingSince"), "Cap window must survive relaunch")
+    assertTrue(source.contains("if alertPendingSince == nil { alertPendingSince = Date() }"), "Re-entering deferral must not restart the cap window")
+    assertTrue(source.contains("state.fiveMoreClickCount = fiveMoreClickCount"), "Extension escalation must survive relaunch")
+}
+
+test("Enforcement state is persisted") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("struct PersistedState"), "App should persist runtime state")
+    assertTrue(source.contains("PersistedState.writeHeartbeat()"), "tick should write a liveness heartbeat")
+    assertTrue(source.contains("restorePersistedState()"), "start should restore persisted state")
+    assertTrue(source.contains("static func launchDecision"), "Launch decision should be a testable pure function")
+}
+
+test("Pause requires the typing challenge and is capped at 3 hours") {
+    let source = sourceFileContents()
+    assertTrue(source.contains("struct TypingChallengeView"), "Typing challenge view should exist")
+    assertTrue(source.contains("maxPauseDuration: TimeInterval = 3 * 3600"), "Pause must be capped at 3 hours")
+    assertTrue(source.contains("enum ChallengeWords"), "Challenge word pool should exist")
+    assertTrue(source.contains("SettingsGate.weakeningChanges"), "Settings save should classify weakening changes")
 }
 
 test("Snooze durations are settings-backed") {
